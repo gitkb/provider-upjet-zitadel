@@ -6,6 +6,7 @@ package config
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -59,7 +60,14 @@ func principalOrganization(ctx context.Context, setup map[string]any, token stri
 	if domain == "" || strings.ContainsAny(domain, "/?#@") {
 		return "", fmt.Errorf("cannot discover login policy organization: invalid provider domain")
 	}
-	insecure, _ := setup["insecure"].(bool)
+	insecure, err := discoveryBool(setup, "insecure")
+	if err != nil {
+		return "", err
+	}
+	skipTLSVerification, err := discoveryBool(setup, "insecure_skip_verify_tls")
+	if err != nil {
+		return "", err
+	}
 	scheme, port := "https", "443"
 	if insecure {
 		scheme, port = "http", "80"
@@ -89,6 +97,13 @@ func principalOrganization(ctx context.Context, setup map[string]any, token stri
 		}
 	}
 	client := &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
+	if skipTLSVerification {
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		// Match the provider's explicit TLS verification opt-out for this request only.
+		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+		defer transport.CloseIdleConnections()
+		client.Transport = transport
+	}
 	response, err := client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("cannot discover login policy organization: request failed")
@@ -106,4 +121,18 @@ func principalOrganization(ctx context.Context, setup map[string]any, token stri
 		return "", fmt.Errorf("cannot discover login policy organization: invalid response")
 	}
 	return result.Org.ID, nil
+}
+
+func discoveryBool(setup map[string]any, key string) (bool, error) {
+	switch value := setup[key].(type) {
+	case nil:
+		return false, nil
+	case bool:
+		return value, nil
+	case string:
+		if parsed, err := strconv.ParseBool(value); err == nil {
+			return parsed, nil
+		}
+	}
+	return false, fmt.Errorf("cannot discover login policy organization: invalid provider %s", key)
 }
