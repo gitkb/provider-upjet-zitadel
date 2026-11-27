@@ -46,22 +46,78 @@ func TestPrincipalOrganization(t *testing.T) {
 	}))
 	defer server.Close()
 	host, port, _ := net.SplitHostPort(strings.TrimPrefix(server.URL, "http://"))
-	setup := map[string]any{"access_token": "test-only", "domain": host, "port": port, "insecure": true, "transport_headers": map[string]any{"x-zitadel-instance-host": "auth.example.test"}}
-	setups := []map[string]any{
-		{"configuration": setup},
-		(ujterraform.Setup{Configuration: ujterraform.ProviderConfiguration(setup)}).Map(),
-	}
-	for _, configured := range setups {
-		for i := 0; i < 2; i++ {
-			parameters := map[string]any{}
-			id, err := loginPolicyExternalName.GetIDFn(context.Background(), "", parameters, configured)
-			if err != nil || id != "system-org" || parameters["org_id"] != "system-org" {
-				t.Fatalf("got %q, %v", id, err)
+	for _, insecure := range []any{true, "true"} {
+		setup := map[string]any{"access_token": "test-only", "domain": host, "port": port, "insecure": insecure, "transport_headers": map[string]any{"x-zitadel-instance-host": "auth.example.test"}}
+		setups := []map[string]any{
+			{"configuration": setup},
+			(ujterraform.Setup{Configuration: ujterraform.ProviderConfiguration(setup)}).Map(),
+		}
+		for _, configured := range setups {
+			for i := 0; i < 2; i++ {
+				parameters := map[string]any{}
+				id, err := loginPolicyExternalName.GetIDFn(context.Background(), "", parameters, configured)
+				if err != nil || id != "system-org" || parameters["org_id"] != "system-org" {
+					t.Fatalf("insecure %T: got %q, %v", insecure, id, err)
+				}
 			}
 		}
 	}
-	if calls.Load() != 4 {
+	if calls.Load() != 8 {
 		t.Fatalf("expected repeatable read-only discovery; calls=%d", calls.Load())
+	}
+}
+
+func TestPrincipalOrganizationTLSVerification(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"org":{"id":"tls-org"}}`))
+	}))
+	defer server.Close()
+	host, port, err := net.SplitHostPort(strings.TrimPrefix(server.URL, "https://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		skip any
+		want string
+	}{
+		{name: "default verifies TLS"},
+		{name: "string false verifies TLS", skip: "false"},
+		{name: "explicit boolean opt-out", skip: true, want: "tls-org"},
+		{name: "explicit string opt-out", skip: "true", want: "tls-org"},
+		{name: "verification still enabled after opt-out", skip: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setup := map[string]any{"domain": host, "port": port, "insecure": "false"}
+			if tc.skip != nil {
+				setup["insecure_skip_verify_tls"] = tc.skip
+			}
+			id, err := principalOrganization(context.Background(), setup, "test-only")
+			if tc.want == "" {
+				if err == nil || err.Error() != "cannot discover login policy organization: request failed" {
+					t.Fatalf("expected sanitized TLS verification failure, got %q, %v", id, err)
+				}
+				return
+			}
+			if err != nil || id != tc.want {
+				t.Fatalf("got %q, %v; want %q", id, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestPrincipalOrganizationRejectsInvalidTransportFlags(t *testing.T) {
+	for _, key := range []string{"insecure", "insecure_skip_verify_tls"} {
+		t.Run(key, func(t *testing.T) {
+			for _, invalid := range []any{"sensitive-value", 42} {
+				setup := map[string]any{"domain": "configuration.example.test", key: invalid}
+				_, err := principalOrganization(context.Background(), setup, "test-only")
+				if err == nil || err.Error() != "cannot discover login policy organization: invalid provider "+key {
+					t.Fatalf("expected sanitized flag error, got %v", err)
+				}
+			}
+		})
 	}
 }
 
