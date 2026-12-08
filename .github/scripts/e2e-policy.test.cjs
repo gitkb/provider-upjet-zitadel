@@ -15,7 +15,7 @@ function fixture() {
   const outputs = {};
   const context = {
     eventName: 'issue_comment', repo: {owner: 'gitkb', repo: 'provider'},
-    serverUrl: 'https://github.com', runId: 123,
+    serverUrl: 'https://github.com', runId: 123, runAttempt: 1,
     payload: {action: 'created', repository: {...repo}, issue: {number: 7, pull_request: {}},
       comment: {body: `/test-examples="examples/zone" sha=${approvedSha}`, user: {login: 'maintainer'}}},
   };
@@ -37,7 +37,7 @@ function fixture() {
     git: {getTree: async args => {calls.push(['tree', args]); return {data: tree};}},
   }};
   return {github, context, core: {setOutput: (key, value) => {outputs[key] = value;}},
-    calls, outputs, pr, tree, grant, runAttempt: '1'};
+    calls, outputs, pr, tree, grant};
 }
 
 async function rejects(f, pattern) {
@@ -150,40 +150,34 @@ test('reporting writes status only to the approved SHA and validates all inputs'
   const f = fixture();
   await report({...f, headSha: approvedSha, statusContext: 'Uptest-0123456789abcdef', state: 'failure'});
   assert.deepEqual(f.calls, [['status', {owner: 'gitkb', repo: 'provider', sha: approvedSha,
-    context: 'Uptest-0123456789abcdef-123-1', state: 'failure',
+    context: 'Uptest-0123456789abcdef-123', state: 'failure',
     target_url: 'https://github.com/gitkb/provider/actions/runs/123', description: 'Failed'}]]);
   for (const bad of [{headSha: 'main'}, {statusContext: 'untrusted\ncontext'}, {state: 'skipped'}]) {
     await assert.rejects(report({...f, headSha: approvedSha, statusContext: 'Uptest-0123456789abcdef', state: 'success', ...bad}), /Invalid approved/);
   }
 });
 
-test('separate runs and partial rerun attempts cannot overwrite each other statuses', async () => {
+test('a result-only retry finishes its original pending status while separate runs stay isolated', async () => {
   const f = fixture();
   const approval = {headSha: approvedSha, statusContext: 'Uptest-0123456789abcdef'};
   await report({...f, ...approval, state: 'pending'});
   await report({...f, ...approval, context: {...f.context, runId: 124}, state: 'failure'});
-  await report({...f, ...approval, state: 'success'});
-  // A successful admission output reused by "rerun failed jobs" remains a
-  // path key; the reporting job scopes the new result to its current attempt.
-  await report({...f, ...approval, runAttempt: '2', state: 'success'});
+  // Pending and execution succeeded in attempt 1, but reporting failed before
+  // publishing. "Rerun failed jobs" retries only reporting in attempt 2.
+  await report({...f, ...approval, context: {...f.context, runAttempt: 2}, state: 'success'});
   const statuses = f.calls.filter(([name]) => name === 'status').map(([, args]) => args);
+  assert.equal(statuses[0].state, 'pending');
+  assert.equal(statuses[2].state, 'success');
   assert.equal(statuses[0].context, statuses[2].context);
   assert.notEqual(statuses[1].context, statuses[2].context);
-  assert.notEqual(statuses[2].context, statuses[3].context);
-  assert.equal(statuses[3].context, 'Uptest-0123456789abcdef-123-2');
+  assert.equal(statuses[2].context, 'Uptest-0123456789abcdef-123');
   assert.ok(statuses.every(status => status.context.length <= 64));
-  await report({...f, ...approval, context: {...f.context, runId: Number.MAX_SAFE_INTEGER},
-    runAttempt: '999999999', state: 'success'});
+  await report({...f, ...approval, context: {...f.context, runId: Number.MAX_SAFE_INTEGER}, state: 'success'});
   assert.ok(f.calls.at(-1)[1].context.length <= 64);
 });
 
-test('missing or malformed trusted run identity is denied before reporting', async () => {
-  for (const runAttempt of [undefined, '0', '01', '1\nother', '9999999999']) {
-    const f = fixture();
-    await assert.rejects(report({...f, headSha: approvedSha, statusContext: 'Uptest-0123456789abcdef', state: 'success', runAttempt}), /Invalid approved/);
-    assert.deepEqual(f.calls, []);
-  }
-  for (const runId of [undefined, 0, -1, NaN, Infinity, 1.5]) {
+test('missing or malformed trusted logical run identity is denied before reporting', async () => {
+  for (const runId of [undefined, 0, -1, NaN, Infinity, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
     const f = fixture(); f.context.runId = runId;
     await assert.rejects(report({...f, headSha: approvedSha, statusContext: 'Uptest-0123456789abcdef', state: 'success'}), /Invalid approved/);
     assert.deepEqual(f.calls, []);
@@ -207,7 +201,6 @@ test('workflow isolates trusted policy/reporting code from PR execution', () => 
   assert.doesNotMatch(execution, /statuses: write|pull-requests: write|GH_TOKEN:|GITHUB_TOKEN:|gh pr checkout/);
   assert.match(execution, /concurrency:\n      group: privileged-e2e-\$\{\{ github\.repository \}\}\n      cancel-in-progress: false\n      queue: max/);
   assert.doesNotMatch(workflow, /^concurrency:/m);
-  for (const reporter of [pending, result]) assert.match(reporter, /runAttempt: process\.env\.GITHUB_RUN_ATTEMPT/);
   for (const trusted of [admission, pending, result]) assert.doesNotMatch(trusted, /concurrency:/);
   assert.doesNotMatch(workflow, /echo "\$\{\{ secrets\./);
 });

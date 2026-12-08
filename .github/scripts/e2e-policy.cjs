@@ -94,19 +94,18 @@ async function authorize({github, context, core}) {
   core.setOutput('allowed', 'true');
 }
 
-async function report({github, context, headSha, statusContext, state, runAttempt}) {
+async function report({github, context, headSha, statusContext, state}) {
   if (!SHA.test(headSha || '') || !STATUS_CONTEXT.test(statusContext || '') ||
       !['pending', 'success', 'failure', 'error'].includes(state) ||
-      !Number.isSafeInteger(context.runId) || context.runId <= 0 ||
-      !/^[1-9][0-9]{0,8}$/.test(String(runAttempt))) {
+      !Number.isSafeInteger(context.runId) || context.runId <= 0) {
     throw new Error('Invalid approved commit, status context, or result.');
   }
   await github.rest.repos.createCommitStatus({
     ...context.repo,
     sha: headSha,
-    // Use the reporting job's current attempt, not a suffix frozen into an
-    // earlier successful admission job whose outputs a partial rerun reuses.
-    context: `${statusContext}-${context.runId}-${runAttempt}`,
+    // One logical run owns this status across retries. A result-only retry
+    // must finish its original pending check; a different run gets a new key.
+    context: `${statusContext}-${context.runId}`,
     state,
     target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
     description: {pending: 'Running...', success: 'Passed', failure: 'Failed', error: 'Could not complete'}[state],

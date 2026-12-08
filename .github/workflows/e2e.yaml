@@ -72,7 +72,6 @@ jobs:
             await report({ github, context,
               headSha: process.env.E2E_HEAD_SHA,
               statusContext: process.env.E2E_STATUS_CONTEXT,
-              runAttempt: process.env.GITHUB_RUN_ATTEMPT,
               state: 'pending' });
 
   uptest:
@@ -176,5 +175,4 @@ jobs:
             await report({ github, context,
               headSha: process.env.E2E_HEAD_SHA,
               statusContext: process.env.E2E_STATUS_CONTEXT,
-              runAttempt: process.env.GITHUB_RUN_ATTEMPT,
               state: process.env.E2E_RESULT === 'success' ? 'success' : 'failure' });
