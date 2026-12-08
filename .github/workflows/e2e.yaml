@@ -72,6 +72,7 @@ jobs:
             await report({ github, context,
               headSha: process.env.E2E_HEAD_SHA,
               statusContext: process.env.E2E_STATUS_CONTEXT,
+              runAttempt: process.env.GITHUB_RUN_ATTEMPT,
               state: 'pending' });
 
   uptest:
@@ -82,6 +83,7 @@ jobs:
     concurrency:
       group: privileged-e2e-${{ github.repository }}
       cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
@@ -174,4 +176,5 @@ jobs:
             await report({ github, context,
               headSha: process.env.E2E_HEAD_SHA,
               statusContext: process.env.E2E_STATUS_CONTEXT,
+              runAttempt: process.env.GITHUB_RUN_ATTEMPT,
               state: process.env.E2E_RESULT === 'success' ? 'success' : 'failure' });

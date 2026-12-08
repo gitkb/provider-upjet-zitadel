@@ -90,4 +90,7 @@ without persisted Git credentials. Status reporting runs in separate jobs.
 
 Approved E2E executions are serialized per repository so runs using shared cloud
 credentials and resource names cannot overlap. A new request does not cancel a
-running test or its cleanup. Unapproved requests never enter this execution queue.
+running test or its cleanup. Up to 100 approved executions may wait; excess
+requests are rejected. Unapproved requests never enter this execution queue.
+Each workflow run and rerun reports its result under a separate commit-status
+context so an earlier execution cannot overwrite a later result.

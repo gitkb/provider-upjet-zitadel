@@ -37,7 +37,7 @@ function fixture() {
     git: {getTree: async args => {calls.push(['tree', args]); return {data: tree};}},
   }};
   return {github, context, core: {setOutput: (key, value) => {outputs[key] = value;}},
-    calls, outputs, pr, tree, grant};
+    calls, outputs, pr, tree, grant, runAttempt: '1'};
 }
 
 async function rejects(f, pattern) {
@@ -150,10 +150,43 @@ test('reporting writes status only to the approved SHA and validates all inputs'
   const f = fixture();
   await report({...f, headSha: approvedSha, statusContext: 'Uptest-0123456789abcdef', state: 'failure'});
   assert.deepEqual(f.calls, [['status', {owner: 'gitkb', repo: 'provider', sha: approvedSha,
-    context: 'Uptest-0123456789abcdef', state: 'failure',
+    context: 'Uptest-0123456789abcdef-123-1', state: 'failure',
     target_url: 'https://github.com/gitkb/provider/actions/runs/123', description: 'Failed'}]]);
   for (const bad of [{headSha: 'main'}, {statusContext: 'untrusted\ncontext'}, {state: 'skipped'}]) {
     await assert.rejects(report({...f, headSha: approvedSha, statusContext: 'Uptest-0123456789abcdef', state: 'success', ...bad}), /Invalid approved/);
+  }
+});
+
+test('separate runs and partial rerun attempts cannot overwrite each other statuses', async () => {
+  const f = fixture();
+  const approval = {headSha: approvedSha, statusContext: 'Uptest-0123456789abcdef'};
+  await report({...f, ...approval, state: 'pending'});
+  await report({...f, ...approval, context: {...f.context, runId: 124}, state: 'failure'});
+  await report({...f, ...approval, state: 'success'});
+  // A successful admission output reused by "rerun failed jobs" remains a
+  // path key; the reporting job scopes the new result to its current attempt.
+  await report({...f, ...approval, runAttempt: '2', state: 'success'});
+  const statuses = f.calls.filter(([name]) => name === 'status').map(([, args]) => args);
+  assert.equal(statuses[0].context, statuses[2].context);
+  assert.notEqual(statuses[1].context, statuses[2].context);
+  assert.notEqual(statuses[2].context, statuses[3].context);
+  assert.equal(statuses[3].context, 'Uptest-0123456789abcdef-123-2');
+  assert.ok(statuses.every(status => status.context.length <= 64));
+  await report({...f, ...approval, context: {...f.context, runId: Number.MAX_SAFE_INTEGER},
+    runAttempt: '999999999', state: 'success'});
+  assert.ok(f.calls.at(-1)[1].context.length <= 64);
+});
+
+test('missing or malformed trusted run identity is denied before reporting', async () => {
+  for (const runAttempt of [undefined, '0', '01', '1\nother', '9999999999']) {
+    const f = fixture();
+    await assert.rejects(report({...f, headSha: approvedSha, statusContext: 'Uptest-0123456789abcdef', state: 'success', runAttempt}), /Invalid approved/);
+    assert.deepEqual(f.calls, []);
+  }
+  for (const runId of [undefined, 0, -1, NaN, Infinity, 1.5]) {
+    const f = fixture(); f.context.runId = runId;
+    await assert.rejects(report({...f, headSha: approvedSha, statusContext: 'Uptest-0123456789abcdef', state: 'success'}), /Invalid approved/);
+    assert.deepEqual(f.calls, []);
   }
 });
 
@@ -172,8 +205,9 @@ test('workflow isolates trusted policy/reporting code from PR execution', () => 
   assert.match(execution, /persist-credentials: false/);
   assert.match(execution, /permissions:\n      contents: read/);
   assert.doesNotMatch(execution, /statuses: write|pull-requests: write|GH_TOKEN:|GITHUB_TOKEN:|gh pr checkout/);
-  assert.match(execution, /concurrency:\n      group: privileged-e2e-\$\{\{ github\.repository \}\}\n      cancel-in-progress: false/);
+  assert.match(execution, /concurrency:\n      group: privileged-e2e-\$\{\{ github\.repository \}\}\n      cancel-in-progress: false\n      queue: max/);
   assert.doesNotMatch(workflow, /^concurrency:/m);
+  for (const reporter of [pending, result]) assert.match(reporter, /runAttempt: process\.env\.GITHUB_RUN_ATTEMPT/);
   for (const trusted of [admission, pending, result]) assert.doesNotMatch(trusted, /concurrency:/);
   assert.doesNotMatch(workflow, /echo "\$\{\{ secrets\./);
 });

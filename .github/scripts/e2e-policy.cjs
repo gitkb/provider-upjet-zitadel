@@ -94,15 +94,19 @@ async function authorize({github, context, core}) {
   core.setOutput('allowed', 'true');
 }
 
-async function report({github, context, headSha, statusContext, state}) {
+async function report({github, context, headSha, statusContext, state, runAttempt}) {
   if (!SHA.test(headSha || '') || !STATUS_CONTEXT.test(statusContext || '') ||
-      !['pending', 'success', 'failure', 'error'].includes(state)) {
+      !['pending', 'success', 'failure', 'error'].includes(state) ||
+      !Number.isSafeInteger(context.runId) || context.runId <= 0 ||
+      !/^[1-9][0-9]{0,8}$/.test(String(runAttempt))) {
     throw new Error('Invalid approved commit, status context, or result.');
   }
   await github.rest.repos.createCommitStatus({
     ...context.repo,
     sha: headSha,
-    context: statusContext,
+    // Use the reporting job's current attempt, not a suffix frozen into an
+    // earlier successful admission job whose outputs a partial rerun reuses.
+    context: `${statusContext}-${context.runId}-${runAttempt}`,
     state,
     target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
     description: {pending: 'Running...', success: 'Passed', failure: 'Failed', error: 'Could not complete'}[state],
