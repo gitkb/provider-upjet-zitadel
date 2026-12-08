@@ -68,7 +68,8 @@ async function authorize({github, context, core}) {
     entry.path.endsWith('.yaml'));
   const selected = new Set();
   for (const selector of selectors) {
-    const matches = candidates.filter(entry => entry.path === selector || entry.path.startsWith(`${selector}/`));
+    const matches = candidates.filter(entry => entry.path === selector || entry.path.startsWith(`${selector}/`))
+      .sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
     if (matches.length === 0) {
       throw new Error(`No regular YAML examples found for ${selector} at the approved commit.`);
     }
@@ -82,7 +83,8 @@ async function authorize({github, context, core}) {
       selected.add(entry.path);
     }
   }
-  const exampleList = [...selected].sort().join(',');
+  // Preserve the caller's resource order: uptest deletion hooks can depend on it.
+  const exampleList = [...selected].join(',');
   if (exampleList.length > 16384) {
     throw new Error('Too many examples selected; use a narrower path.');
   }

@@ -77,7 +77,9 @@ After reviewing the exact head commit, comment with its full lowercase SHA:
 ```
 
 Use comma-separated paths under `examples/` or `examples-generated/` to select
-YAML files or directories. The SHA must match the current PR head; a later push
+YAML files or directories. Explicit selector order is preserved; files within
+each directory are sorted and duplicates run once. The SHA must match the
+current PR head; a later push
 requires a new review and command. Fork PRs are rejected even if a maintainer
 posts the command. To test a contribution with privileged E2E credentials, first
 review it and move the approved changes to a branch in this repository.

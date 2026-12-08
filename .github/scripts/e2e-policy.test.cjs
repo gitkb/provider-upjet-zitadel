@@ -58,6 +58,14 @@ test('authorized internal PR produces immutable SHA and regular example files on
   assert.equal(f.calls[2][1].tree_sha, approvedSha);
 });
 
+test('explicit selector order is preserved and overlapping selections are deduplicated', async () => {
+  const f = fixture();
+  f.context.payload.comment.body = `/test-examples="examples/other.yaml,examples/zone,examples/zone/config.yaml" sha=${approvedSha}`;
+  await authorize(f);
+  assert.equal(f.outputs.allowed, 'true');
+  assert.equal(f.outputs.example_list, 'examples/other.yaml,examples/zone/config.yaml,examples/zone/zone.yaml');
+});
+
 test('unrelated comments and non-PR events do not call any API', async () => {
   for (const mutate of [f => {f.context.payload.comment.body = 'please test this';},
     f => {delete f.context.payload.issue.pull_request;},
