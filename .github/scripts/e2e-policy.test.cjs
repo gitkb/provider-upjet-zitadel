@@ -8,14 +8,14 @@ const {readFileSync} = require('node:fs');
 const {authorize, parseCommand, report} = require('./e2e-policy.cjs');
 
 const approvedSha = 'a'.repeat(40);
-const repo = {id: 42, full_name: 'gitkb/provider', fork: true};
+const repo = {id: 42, full_name: 'gitkb/provider', fork: true, private: true, visibility: 'private'};
 
 function fixture() {
   const calls = [];
   const outputs = {};
   const context = {
     eventName: 'issue_comment', repo: {owner: 'gitkb', repo: 'provider'},
-    serverUrl: 'https://github.com', runId: 123, runAttempt: 1,
+    serverUrl: 'https://github.com', runId: 123, runNumber: 17, runAttempt: 1,
     payload: {action: 'created', repository: {...repo}, issue: {number: 7, pull_request: {}},
       comment: {body: `/test-examples="examples/zone" sha=${approvedSha}`, user: {login: 'maintainer'}}},
   };
@@ -28,16 +28,21 @@ function fixture() {
     {type: 'blob', mode: '100644', path: 'examples/other.yaml'},
   ]};
   const grant = {permission: 'write'};
+  const liveRepository = {...repo};
+  const history = [];
   const github = {rest: {
     repos: {
+      get: async args => {calls.push(['repository', args]); return {data: liveRepository};},
+      listCommitStatusesForRef: async args => {calls.push(['statuses', args]); return {data: history};},
       getCollaboratorPermissionLevel: async args => {calls.push(['permission', args]); return {data: grant};},
-      createCommitStatus: async args => {calls.push(['status', args]);},
+      createCommitStatus: async args => {calls.push(['status', args]); history.unshift(args);},
     },
     pulls: {get: async args => {calls.push(['pr', args]); return {data: pr};}},
     git: {getTree: async args => {calls.push(['tree', args]); return {data: tree};}},
   }};
+  github.paginate = async (method, args) => (await method(args)).data;
   return {github, context, core: {setOutput: (key, value) => {outputs[key] = value;}},
-    calls, outputs, pr, tree, grant};
+    calls, outputs, pr, tree, grant, liveRepository, history};
 }
 
 async function rejects(f, pattern) {
@@ -47,15 +52,16 @@ async function rejects(f, pattern) {
   assert.ok(!f.calls.some(([name]) => name === 'status'));
 }
 
-test('authorized internal PR produces immutable SHA and regular example files only', async () => {
+test('authorized private internal PR produces immutable SHA and regular example files only', async () => {
   const f = fixture();
   await authorize(f);
   assert.equal(f.outputs.allowed, 'true');
   assert.equal(f.outputs.head_sha, approvedSha);
   assert.equal(f.outputs.example_list, 'examples/zone/config.yaml,examples/zone/zone.yaml');
   assert.match(f.outputs.status_context, /^Uptest-[a-f0-9]{16}$/);
-  assert.deepEqual(f.calls.map(([name]) => name), ['permission', 'pr', 'tree']);
-  assert.equal(f.calls[2][1].tree_sha, approvedSha);
+  assert.deepEqual(f.calls.map(([name]) => name), ['repository', 'permission', 'pr', 'tree']);
+  assert.equal(f.calls[3][1].tree_sha, approvedSha);
+  assert.equal(f.outputs.private_repository, 'true');
 });
 
 test('explicit selector order is preserved and overlapping selections are deduplicated', async () => {
@@ -74,6 +80,28 @@ test('unrelated comments and non-PR events do not call any API', async () => {
     const f = fixture(); mutate(f); await authorize(f);
     assert.equal(f.outputs.allowed, 'false'); assert.deepEqual(f.calls, []);
   }
+});
+
+test('public internal PRs, missing privacy and internal repositories require a private executor', async () => {
+  for (const mutate of [
+    f => {f.liveRepository.private = false; f.liveRepository.visibility = 'public'; f.context.payload.repository.private = false;},
+    f => {delete f.liveRepository.private;},
+    f => {delete f.liveRepository.visibility;},
+    f => {f.liveRepository.visibility = 'internal';},
+    f => {delete f.context.payload.repository.private;},
+    f => {f.context.payload.repository.private = false;},
+  ]) {
+    const f = fixture(); mutate(f);
+    await rejects(f, /private repository executor/);
+    assert.equal(f.outputs.private_repository, 'false');
+    assert.deepEqual(f.calls.map(([name]) => name), ['repository']);
+  }
+});
+
+test('the live repository privacy check is mandatory and identity-bound', async () => {
+  const f = fixture(); f.liveRepository.id = 99;
+  await rejects(f, /live repository identity/);
+  assert.deepEqual(f.calls.map(([name]) => name), ['repository']);
 });
 
 test('full explicit approval SHA is required', async () => {
@@ -97,7 +125,7 @@ test('read-only and non-collaborators never reach PR lookup', async () => {
   for (const permission of ['read', 'triage', 'none', undefined]) {
     const f = fixture(); f.grant.permission = permission;
     await rejects(f, /write or admin/);
-    assert.deepEqual(f.calls.map(([name]) => name), ['permission']);
+    assert.deepEqual(f.calls.map(([name]) => name), ['repository', 'permission']);
   }
 });
 
@@ -146,41 +174,87 @@ test('API errors fail closed', async () => {
   await rejects(f, /API unavailable/);
 });
 
-test('reporting writes status only to the approved SHA and validates all inputs', async () => {
+test('reporting targets only the approved SHA and one stable selection context', async () => {
   const f = fixture();
   await report({...f, headSha: approvedSha, statusContext: 'Uptest-0123456789abcdef', state: 'failure'});
-  assert.deepEqual(f.calls, [['status', {owner: 'gitkb', repo: 'provider', sha: approvedSha,
-    context: 'Uptest-0123456789abcdef-123', state: 'failure',
-    target_url: 'https://github.com/gitkb/provider/actions/runs/123', description: 'Failed'}]]);
+  assert.deepEqual(f.calls, [
+    ['repository', {owner: 'gitkb', repo: 'provider'}],
+    ['statuses', {owner: 'gitkb', repo: 'provider', ref: approvedSha, per_page: 100}],
+    ['status', {owner: 'gitkb', repo: 'provider', sha: approvedSha,
+      context: 'Uptest-0123456789abcdef', state: 'failure',
+      target_url: 'https://github.com/gitkb/provider/actions/runs/123', description: 'E2E run 17: Failed'}],
+  ]);
   for (const bad of [{headSha: 'main'}, {statusContext: 'untrusted\ncontext'}, {state: 'skipped'}]) {
     await assert.rejects(report({...f, headSha: approvedSha, statusContext: 'Uptest-0123456789abcdef', state: 'success', ...bad}), /Invalid approved/);
   }
 });
 
-test('a result-only retry finishes its original pending status while separate runs stay isolated', async () => {
+test('a fresh successful approval clears an earlier failure in the combined status', async () => {
+  const f = fixture();
+  const approval = {headSha: approvedSha, statusContext: 'Uptest-0123456789abcdef'};
+  await report({...f, ...approval, state: 'failure'});
+  const newer = {...f.context, runId: 124, runNumber: 18};
+  await report({...f, ...approval, context: newer, state: 'pending'});
+  await report({...f, ...approval, context: newer, state: 'success'});
+  assert.equal(new Set(f.history.map(status => status.context)).size, 1);
+  assert.equal(f.history[0].state, 'success');
+  assert.equal(f.history[0].description, 'E2E run 18: Passed');
+});
+
+test('late pending and result reports from older approvals cannot replace a newer owner', async () => {
+  const f = fixture();
+  const approval = {headSha: approvedSha, statusContext: 'Uptest-0123456789abcdef'};
+  await report({...f, ...approval, context: {...f.context, runId: 124, runNumber: 18}, state: 'pending'});
+  for (const state of ['pending', 'success', 'failure', 'error']) {
+    const result = await report({...f, ...approval, state});
+    assert.equal(result.published, false);
+    assert.equal(result.owner, 18);
+  }
+  assert.equal(f.history.length, 1);
+  assert.equal(f.history[0].state, 'pending');
+});
+
+test('result-only retries and duplicate attempts finish the same pending status', async () => {
   const f = fixture();
   const approval = {headSha: approvedSha, statusContext: 'Uptest-0123456789abcdef'};
   await report({...f, ...approval, state: 'pending'});
-  await report({...f, ...approval, context: {...f.context, runId: 124}, state: 'failure'});
-  // Pending and execution succeeded in attempt 1, but reporting failed before
-  // publishing. "Rerun failed jobs" retries only reporting in attempt 2.
   await report({...f, ...approval, context: {...f.context, runAttempt: 2}, state: 'success'});
-  const statuses = f.calls.filter(([name]) => name === 'status').map(([, args]) => args);
-  assert.equal(statuses[0].state, 'pending');
-  assert.equal(statuses[2].state, 'success');
-  assert.equal(statuses[0].context, statuses[2].context);
-  assert.notEqual(statuses[1].context, statuses[2].context);
-  assert.equal(statuses[2].context, 'Uptest-0123456789abcdef-123');
-  assert.ok(statuses.every(status => status.context.length <= 64));
-  await report({...f, ...approval, context: {...f.context, runId: Number.MAX_SAFE_INTEGER}, state: 'success'});
-  assert.ok(f.calls.at(-1)[1].context.length <= 64);
+  await report({...f, ...approval, context: {...f.context, runAttempt: 3}, state: 'pending'});
+  await report({...f, ...approval, context: {...f.context, runAttempt: 3}, state: 'success'});
+  assert.equal(new Set(f.history.map(status => status.context)).size, 1);
+  assert.equal(f.history[0].state, 'success');
+  assert.ok(f.history.every(status => status.description.length <= 140));
 });
 
-test('missing or malformed trusted logical run identity is denied before reporting', async () => {
-  for (const runId of [undefined, 0, -1, NaN, Infinity, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
-    const f = fixture(); f.context.runId = runId;
-    await assert.rejects(report({...f, headSha: approvedSha, statusContext: 'Uptest-0123456789abcdef', state: 'success'}), /Invalid approved/);
-    assert.deepEqual(f.calls, []);
+test('public or unknown live repository privacy blocks status reads and writes', async () => {
+  for (const mutate of [f => {f.liveRepository.private = false;}, f => {delete f.liveRepository.private;},
+    f => {f.liveRepository.visibility = 'internal';}, f => {delete f.liveRepository.visibility;}]) {
+    const f = fixture(); mutate(f);
+    await assert.rejects(report({...f, headSha: approvedSha, statusContext: 'Uptest-0123456789abcdef', state: 'success'}), /private repository executor/);
+    assert.deepEqual(f.calls.map(([name]) => name), ['repository']);
+    assert.deepEqual(f.history, []);
+  }
+});
+
+test('status-read and malformed prior-ownership failures cannot publish', async () => {
+  const approval = {headSha: approvedSha, statusContext: 'Uptest-0123456789abcdef', state: 'success'};
+  const unavailable = fixture();
+  unavailable.github.rest.repos.listCommitStatusesForRef = async () => {throw new Error('Status API unavailable');};
+  await assert.rejects(report({...unavailable, ...approval}), /Status API unavailable/);
+  assert.deepEqual(unavailable.history, []);
+  const invalid = fixture();
+  invalid.history.push({context: approval.statusContext, description: 'E2E run 9007199254740993: Passed'});
+  await assert.rejects(report({...invalid, ...approval}), /prior E2E status ownership/);
+  assert.equal(invalid.history.length, 1);
+});
+
+test('malformed trusted run identity is denied before reporting', async () => {
+  for (const field of ['runId', 'runNumber']) {
+    for (const value of [undefined, 0, -1, NaN, Infinity, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      const f = fixture(); f.context[field] = value;
+      await assert.rejects(report({...f, headSha: approvedSha, statusContext: 'Uptest-0123456789abcdef', state: 'success'}), /Invalid approved/);
+      assert.deepEqual(f.calls, []);
+    }
   }
 });
 
@@ -201,6 +275,48 @@ test('workflow isolates trusted policy/reporting code from PR execution', () => 
   assert.doesNotMatch(execution, /statuses: write|pull-requests: write|GH_TOKEN:|GITHUB_TOKEN:|gh pr checkout/);
   assert.match(execution, /concurrency:\n      group: privileged-e2e-\$\{\{ github\.repository \}\}\n      cancel-in-progress: false\n      queue: max/);
   assert.doesNotMatch(workflow, /^concurrency:/m);
-  for (const trusted of [admission, pending, result]) assert.doesNotMatch(trusted, /concurrency:/);
+  assert.doesNotMatch(admission, /concurrency:/);
+  for (const privileged of [pending, execution, result]) {
+    assert.match(privileged, /github\.event\.repository\.private == true/);
+    assert.match(privileged, /needs\.authorize\.outputs\.private_repository == 'true'/);
+  }
+  for (const reporter of [pending, result]) {
+    assert.match(reporter, /group: privileged-e2e-status-\$\{\{ github\.repository \}\}-\$\{\{ needs\.authorize\.outputs\.head_sha \}\}-\$\{\{ needs\.authorize\.outputs\.status_context \}\}/);
+    assert.match(reporter, /cancel-in-progress: false\n      queue: max/);
+  }
+  assert.match(execution, /timeout-minutes: 360/);
   assert.doesNotMatch(workflow, /echo "\$\{\{ secrets\./);
+});
+
+
+test('the actual result job reports skipped and cancelled execution as incomplete', async () => {
+  const workflow = readFileSync(new URL('../workflows/e2e.yaml', `file://${__filename}`), 'utf8');
+  const resultJob = workflow.split('  result:\n')[1];
+  assert.ok(resultJob, 'trusted result job must exist');
+  const block = resultJob.split('          script: |\n')[1];
+  assert.ok(block, 'trusted result GitHubScript must exist');
+  const script = block.trimEnd().split('\n').map(line => line.slice(12)).join('\n');
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const run = new AsyncFunction('require', 'github', 'context', 'core', 'process', script);
+  for (const [executionResult, expected] of [
+    ['success', 'success'], ['failure', 'failure'], ['cancelled', 'error'], ['skipped', 'error'],
+  ]) {
+    const reports = [];
+    const statusContext = 'Uptest-0123456789abcdef';
+    const env = {
+      APPROVED_SHA: approvedSha, E2E_HEAD_SHA: approvedSha,
+      STATUS_CONTEXT: statusContext, E2E_STATUS_CONTEXT: statusContext,
+      EXECUTION_RESULT: executionResult, E2E_RESULT: executionResult,
+      PENDING_RESULT: 'failure', E2E_PENDING_RESULT: 'failure',
+    };
+    const mockRequire = path => {
+      assert.equal(path, './.github/scripts/e2e-policy.cjs');
+      return {report: async args => {reports.push(args); return {published: true, owner: 17};}};
+    };
+    await run(mockRequire, {}, {}, {info: () => {}}, {env});
+    assert.equal(reports.length, 1);
+    assert.equal(reports[0].headSha, approvedSha);
+    assert.equal(reports[0].statusContext, statusContext);
+    assert.equal(reports[0].state, expected, executionResult);
+  }
 });

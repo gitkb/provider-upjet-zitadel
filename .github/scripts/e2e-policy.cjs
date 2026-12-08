@@ -23,8 +23,25 @@ function parseCommand(body) {
   return {selectors, headSha: match[2]};
 }
 
+async function requirePrivateRepository({github, context}) {
+  const repository = context.payload?.repository;
+  const {owner, repo} = context.repo;
+  if (!Number.isSafeInteger(repository?.id) || repository.id <= 0 ||
+      repository.full_name !== `${owner}/${repo}`) {
+    throw new Error('The event repository identity is missing or inconsistent.');
+  }
+  const {data: live} = await github.rest.repos.get({owner, repo});
+  if (live.id !== repository.id || live.full_name !== repository.full_name) {
+    throw new Error('The live repository identity differs from the event; post a new request.');
+  }
+  if (live.private !== true || live.visibility !== 'private' || repository.private !== true) {
+    throw new Error('Privileged E2E requires a private repository executor. It is intentionally unavailable for public repositories; ordinary pull-request CI remains available.');
+  }
+}
+
 async function authorize({github, context, core}) {
   core.setOutput('allowed', 'false');
+  core.setOutput('private_repository', 'false');
   const {payload} = context;
   const body = payload.comment?.body;
   if (context.eventName !== 'issue_comment' || payload.action !== 'created' ||
@@ -32,13 +49,12 @@ async function authorize({github, context, core}) {
       !body.trim().startsWith('/test-examples')) {
     return;
   }
+  // Public PR workflows can select/cancel repository concurrency groups. An
+  // admission check cannot make a public-repository cloud executor isolated.
+  await requirePrivateRepository({github, context});
   const {selectors, headSha} = parseCommand(body);
   const {owner, repo} = context.repo;
   const repository = payload.repository;
-  if (!Number.isSafeInteger(repository?.id) || repository.id <= 0 ||
-      repository.full_name !== `${owner}/${repo}`) {
-    throw new Error('The event repository identity is missing or inconsistent.');
-  }
   const username = payload.comment?.user?.login;
   if (!username || !Number.isSafeInteger(payload.issue.number)) {
     throw new Error('The comment author or PR number is missing.');
@@ -74,8 +90,6 @@ async function authorize({github, context, core}) {
       throw new Error(`No regular YAML examples found for ${selector} at the approved commit.`);
     }
     for (const entry of matches) {
-      // Tree paths become a comma-separated argument to uptest. Keep each one
-      // in the same restricted namespace and alphabet as the command selectors.
       if (!/^(examples|examples-generated)\/[A-Za-z0-9_./-]+\.yaml$/.test(entry.path) ||
           entry.path.split('/').some(part => part === '.' || part === '..')) {
         throw new Error('An example filename cannot safely be passed to uptest.');
@@ -91,25 +105,44 @@ async function authorize({github, context, core}) {
   core.setOutput('head_sha', headSha);
   core.setOutput('example_list', exampleList);
   core.setOutput('status_context', `Uptest-${createHash('sha256').update(exampleList).digest('hex').slice(0, 16)}`);
+  core.setOutput('private_repository', 'true');
   core.setOutput('allowed', 'true');
 }
 
 async function report({github, context, headSha, statusContext, state}) {
   if (!SHA.test(headSha || '') || !STATUS_CONTEXT.test(statusContext || '') ||
       !['pending', 'success', 'failure', 'error'].includes(state) ||
-      !Number.isSafeInteger(context.runId) || context.runId <= 0) {
-    throw new Error('Invalid approved commit, status context, or result.');
+      !Number.isSafeInteger(context.runId) || context.runId <= 0 ||
+      !Number.isSafeInteger(context.runNumber) || context.runNumber <= 0) {
+    throw new Error('Invalid approved commit, status context, result, or workflow run identity.');
   }
+  await requirePrivateRepository({github, context});
+  // The caller holds the per-SHA/selection reporting concurrency group while
+  // reading and writing. GITHUB_RUN_NUMBER increases for this workflow and is
+  // stable across retries. Retain one context so a fresh success clears an
+  // earlier failure, while an older approval cannot overwrite a newer owner.
+  const statuses = await github.paginate(github.rest.repos.listCommitStatusesForRef,
+    {...context.repo, ref: headSha, per_page: 100});
+  let owner = 0;
+  for (const status of statuses.filter(status => status.context === statusContext)) {
+    const match = /^E2E run ([1-9][0-9]*): /.exec(status.description || '');
+    if (match) {
+      const number = Number(match[1]);
+      if (!Number.isSafeInteger(number)) throw new Error('Invalid prior E2E status ownership metadata.');
+      owner = Math.max(owner, number);
+    }
+  }
+  if (owner > context.runNumber) return {published: false, owner};
+  const label = {pending: 'Pending', success: 'Passed', failure: 'Failed', error: 'Could not complete'}[state];
   await github.rest.repos.createCommitStatus({
     ...context.repo,
     sha: headSha,
-    // One logical run owns this status across retries. A result-only retry
-    // must finish its original pending check; a different run gets a new key.
-    context: `${statusContext}-${context.runId}`,
+    context: statusContext,
     state,
     target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
-    description: {pending: 'Running...', success: 'Passed', failure: 'Failed', error: 'Could not complete'}[state],
+    description: `E2E run ${context.runNumber}: ${label}`,
   });
+  return {published: true, owner: context.runNumber};
 }
 
 module.exports = {authorize, parseCommand, report};

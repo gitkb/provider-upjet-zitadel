@@ -8,8 +8,9 @@ on:
   issue_comment:
     types: [created]
 
-# Fork CI uses pull_request. This privileged comment workflow admits only an
-# explicitly approved, immutable commit from this repository.
+# Fork CI uses pull_request. Credential-bearing E2E requires a trusted private
+# executor: public PR workflows can interfere with repository concurrency groups.
+# Admission rejects this public repository before statuses or cloud execution.
 permissions:
   contents: read
   pull-requests: read
@@ -26,6 +27,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       allowed: ${{ steps.authorize.outputs.allowed }}
+      private_repository: ${{ steps.authorize.outputs.private_repository }}
       head_sha: ${{ steps.authorize.outputs.head_sha }}
       example_list: ${{ steps.authorize.outputs.example_list }}
       status_context: ${{ steps.authorize.outputs.status_context }}
@@ -47,7 +49,11 @@ jobs:
 
   pending:
     needs: authorize
-    if: needs.authorize.outputs.allowed == 'true'
+    if: github.event.repository.private == true && needs.authorize.outputs.private_repository == 'true' && needs.authorize.outputs.allowed == 'true'
+    concurrency:
+      group: privileged-e2e-status-${{ github.repository }}-${{ needs.authorize.outputs.head_sha }}-${{ needs.authorize.outputs.status_context }}
+      cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -76,7 +82,7 @@ jobs:
 
   uptest:
     needs: [authorize, pending]
-    if: needs.authorize.outputs.allowed == 'true'
+    if: github.event.repository.private == true && needs.authorize.outputs.private_repository == 'true' && needs.authorize.outputs.allowed == 'true'
     # Cloud credentials and fixed resource names are shared across approved runs.
     # Only admitted jobs enter this lock, and new comments never cancel cleanup.
     concurrency:
@@ -84,7 +90,7 @@ jobs:
       cancel-in-progress: false
       queue: max
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 360
     permissions:
       contents: read
     steps:
@@ -146,10 +152,16 @@ jobs:
           "${KUBECTL}" delete managed --all || true
 
   result:
-    needs: [authorize, uptest]
+    needs: [authorize, pending, uptest]
     if: >-
       always() && needs.authorize.result == 'success' &&
+      github.event.repository.private == true &&
+      needs.authorize.outputs.private_repository == 'true' &&
       needs.authorize.outputs.allowed == 'true'
+    concurrency:
+      group: privileged-e2e-status-${{ github.repository }}-${{ needs.authorize.outputs.head_sha }}-${{ needs.authorize.outputs.status_context }}
+      cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -169,10 +181,13 @@ jobs:
           E2E_HEAD_SHA: ${{ needs.authorize.outputs.head_sha }}
           E2E_STATUS_CONTEXT: ${{ needs.authorize.outputs.status_context }}
           E2E_RESULT: ${{ needs.uptest.result }}
+          E2E_PENDING_RESULT: ${{ needs.pending.result }}
         with:
           script: |
             const { report } = require('./.github/scripts/e2e-policy.cjs');
+            const result = process.env.E2E_RESULT;
+            core.info(`E2E execution result: ${result}; pending-status result: ${process.env.E2E_PENDING_RESULT}`);
             await report({ github, context,
               headSha: process.env.E2E_HEAD_SHA,
               statusContext: process.env.E2E_STATUS_CONTEXT,
-              state: process.env.E2E_RESULT === 'success' ? 'success' : 'failure' });
+              state: result === 'success' ? 'success' : result === 'failure' ? 'failure' : 'error' });
