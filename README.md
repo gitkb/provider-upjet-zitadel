@@ -70,11 +70,18 @@ Job or injected IDs. See [the example and lifecycle guidance](examples/instance/
 Ordinary pull-request CI runs without E2E credentials, including for forks.
 The privileged E2E workflow accepts only open PRs whose head and base belong
 to this repository, requested by someone with repository write or admin access.
-After reviewing the exact head commit, comment with its full lowercase SHA:
+Choose examples whose required provider configuration and external services
+are prepared by the E2E setup. After reviewing the exact head commit, replace
+both placeholders in this command template:
 
 ```text
-/test-examples="examples/instance" sha=<40-character-head-commit-sha>
+/test-examples="examples/<prepared-example>.yaml" sha=<40-character-head-commit-sha>
 ```
+
+The current setup creates only the legacy `ProviderConfig/default`. For
+`examples/instance/observation.yaml`, prepare `ClusterProviderConfig/default`
+and namespaced `ProviderConfig/system-domains` with the credentials described
+in [the instance example](examples/instance/README.md) before selecting it.
 
 Use comma-separated paths under `examples/` or `examples-generated/` to select
 YAML files or directories. Explicit selector order is preserved; files within
