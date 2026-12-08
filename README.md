@@ -64,3 +64,24 @@ For Helm-bootstrapped installations, a provider-native read-only `Instance` can
 discover the existing instance ID. `CustomDomain` and `TrustedDomain` can then
 use native `instanceIdRef`/`instanceIdSelector` dependencies without a discovery
 Job or injected IDs. See [the example and lifecycle guidance](examples/instance/README.md).
+
+## Maintainer E2E checks
+
+Ordinary pull-request CI runs without E2E credentials, including for forks.
+The privileged E2E workflow accepts only open PRs whose head and base belong
+to this repository, requested by someone with repository write or admin access.
+After reviewing the exact head commit, comment with its full lowercase SHA:
+
+```text
+/test-examples="examples/instance" sha=<40-character-head-commit-sha>
+```
+
+Use comma-separated paths under `examples/` or `examples-generated/` to select
+YAML files or directories. The SHA must match the current PR head; a later push
+requires a new review and command. Fork PRs are rejected even if a maintainer
+posts the command. To test a contribution with privileged E2E credentials, first
+review it and move the approved changes to a branch in this repository.
+
+The admission and status jobs load policy from the workflow's trusted commit.
+Only the test job checks out the approved PR commit, with a read-only token and
+without persisted Git credentials. Status reporting runs in separate jobs.
