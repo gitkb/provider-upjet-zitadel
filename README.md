@@ -87,3 +87,7 @@ review it and move the approved changes to a branch in this repository.
 The admission and status jobs load policy from the workflow's trusted commit.
 Only the test job checks out the approved PR commit, with a read-only token and
 without persisted Git credentials. Status reporting runs in separate jobs.
+
+Approved E2E executions are serialized per repository so runs using shared cloud
+credentials and resource names cannot overlap. A new request does not cancel a
+running test or its cleanup. Unapproved requests never enter this execution queue.

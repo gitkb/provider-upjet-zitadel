@@ -14,11 +14,6 @@ permissions:
   contents: read
   pull-requests: read
 
-# Separate comments cannot cancel each other's approved execution.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.comment.id }}
-  cancel-in-progress: true
-
 env:
   GO_VERSION: "1.26"
 
@@ -82,6 +77,11 @@ jobs:
   uptest:
     needs: [authorize, pending]
     if: needs.authorize.outputs.allowed == 'true'
+    # Cloud credentials and fixed resource names are shared across approved runs.
+    # Only admitted jobs enter this lock, and new comments never cancel cleanup.
+    concurrency:
+      group: privileged-e2e-${{ github.repository }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:

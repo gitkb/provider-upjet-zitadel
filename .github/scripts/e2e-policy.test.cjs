@@ -172,6 +172,8 @@ test('workflow isolates trusted policy/reporting code from PR execution', () => 
   assert.match(execution, /persist-credentials: false/);
   assert.match(execution, /permissions:\n      contents: read/);
   assert.doesNotMatch(execution, /statuses: write|pull-requests: write|GH_TOKEN:|GITHUB_TOKEN:|gh pr checkout/);
-  assert.match(workflow, /group:.*github\.event\.comment\.id/);
+  assert.match(execution, /concurrency:\n      group: privileged-e2e-\$\{\{ github\.repository \}\}\n      cancel-in-progress: false/);
+  assert.doesNotMatch(workflow, /^concurrency:/m);
+  for (const trusted of [admission, pending, result]) assert.doesNotMatch(trusted, /concurrency:/);
   assert.doesNotMatch(workflow, /echo "\$\{\{ secrets\./);
 });
