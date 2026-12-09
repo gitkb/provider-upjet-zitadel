@@ -426,9 +426,10 @@ test('actual workflow setup failures skip the measured test and report incomplet
   const unindent = block => block.trimEnd().split('\n').map(line => line.slice(10)).join('\n');
   const setupScript = unindent(preparation.split('        run: |\n')[1]);
   const testCommand = testStep.match(/\n        run: (.+)/)[1];
-  assert.equal(testCommand, 'make uptest');
-  assert.match(setupScript, /make local-deploy uptest\.prepare/);
-  assert.doesNotMatch(preparation, /id: uptest|UPTEST_CLOUD_CREDENTIALS/);
+  assert.equal(testCommand, 'make uptest UPTEST_SETUP_SCRIPT=');
+  assert.match(setupScript, /make local-deploy uptest\.setup/);
+  assert.doesNotMatch(preparation, /id: uptest/);
+  assert.match(preparation, /UPTEST_CLOUD_CREDENTIALS: \$\{\{ secrets\.UPTEST_CLOUD_CREDENTIALS \}\}/);
   assert.doesNotMatch(testStep, /make e2e|make local-deploy|mkdir |printf /);
   const makefile = readFileSync(new URL('../../Makefile', `file://${__filename}`), 'utf8');
   assert.match(makefile, /^uptest\.prepare: \$\(UPTEST\) \$\(KUBECTL\) \$\(CHAINSAW\) \$\(CROSSPLANE_CLI\)$/m);
@@ -440,12 +441,12 @@ test('actual workflow setup failures skip the measured test and report incomplet
   const directory = mkdtempSync(join(tmpdir(), 'e2e-policy-'));
   try {
     mkdirSync(join(directory, 'bin'));
-    writeFileSync(join(directory, 'bin/make'), '#!/bin/sh\nfor target in "$@"; do\n  echo "$target" >> "$MAKE_TRACE"\n  if [ "$target" = "$FAIL_TARGET" ]; then exit 42; fi\ndone\n', {mode: 0o755});
+    writeFileSync(join(directory, 'bin/make'), '#!/bin/sh\nfor target in "$@"; do\n  case "$target" in *=*) continue;; esac\n  echo "$target" >> "$MAKE_TRACE"\n  if [ "$target" = "$FAIL_TARGET" ]; then exit 42; fi\ndone\n', {mode: 0o755});
     for (const [failTarget, expectedTargets, expected] of [
       ['local-deploy', ['local-deploy'], 'error'],
-      ['uptest.prepare', ['local-deploy', 'uptest.prepare'], 'error'],
-      ['uptest', ['local-deploy', 'uptest.prepare', 'uptest'], 'failure'],
-      ['', ['local-deploy', 'uptest.prepare', 'uptest'], 'success'],
+      ['uptest.setup', ['local-deploy', 'uptest.setup'], 'error'],
+      ['uptest', ['local-deploy', 'uptest.setup', 'uptest'], 'failure'],
+      ['', ['local-deploy', 'uptest.setup', 'uptest'], 'success'],
     ]) {
       const trace = join(directory, 'trace');
       writeFileSync(trace, '');
@@ -467,6 +468,80 @@ test('actual workflow setup failures skip the measured test and report incomplet
           EXECUTION_RESULT: executionResult, E2E_RESULT: executionResult,
           E2E_PRIVATE_EXECUTOR_RESULT: 'success', E2E_TEST_RESULT: testResult}});
       assert.equal(reports[0].state, expected, failTarget);
+    }
+  } finally {
+    rmSync(directory, {recursive: true, force: true});
+  }
+});
+
+test('the real credential hook fails in preparation and is disabled only for the measured invocation', async () => {
+  const workflow = readFileSync(new URL('../workflows/e2e.yaml', `file://${__filename}`), 'utf8');
+  const execution = workflow.split('  uptest:\n')[1].split('\n  result:\n')[0];
+  const preparation = execution.split('      - name: Prepare Uptest\n')[1].split('\n      - name: Run Uptest')[0];
+  const setupScript = preparation.split('        run: |\n')[1].trimEnd().split('\n').map(line => line.slice(10)).join('\n');
+  const testStep = execution.split('      - name: Run Uptest\n')[1].split('\n      - name:')[0];
+  const testCommand = testStep.match(/\n        run: (.+)/)[1];
+  const makefile = readFileSync(new URL('../../Makefile', `file://${__filename}`), 'utf8');
+  const targets = makefile.slice(makefile.indexOf('UPTEST_SETUP_SCRIPT ?='), makefile.indexOf('\nlocal-deploy:'));
+  assert.match(targets, /UPTEST_SETUP_SCRIPT \?= cluster\/test\/setup\.sh/);
+  const resultBlock = workflow.split('  result:\n')[1].split('          script: |\n')[1];
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const runResult = new AsyncFunction('require', 'github', 'context', 'core', 'process',
+    resultBlock.trimEnd().split('\n').map(line => line.slice(12)).join('\n'));
+  const directory = mkdtempSync(join(tmpdir(), 'e2e-hook-'));
+  try {
+    mkdirSync(join(directory, 'bin'));
+    mkdirSync(join(directory, 'cluster/test'), {recursive: true});
+    writeFileSync(join(directory, 'cluster/test/setup.sh'),
+      readFileSync(new URL('../../cluster/test/setup.sh', `file://${__filename}`), 'utf8'));
+    writeFileSync(join(directory, 'bin/kubectl'), '#!/bin/sh\nfor arg in "$@"; do\n  if [ "$arg" = apply ]; then\n    cat >/dev/null\n    echo apply >> "$KUBECTL_TRACE"\n    if [ "$FAIL_SETUP" = 1 ]; then exit 42; fi\n    exit 0\n  fi\ndone\necho kubectl >> "$KUBECTL_TRACE"\n', {mode: 0o755});
+    writeFileSync(join(directory, 'bin/uptest'), '#!/bin/sh\nprintf "%s\\n" "$@" >> "$UPTEST_TRACE"\n', {mode: 0o755});
+    writeFileSync(join(directory, 'Makefile'), [
+      `UPTEST := ${join(directory, 'bin/uptest')}`,
+      `KUBECTL := ${join(directory, 'bin/kubectl')}`,
+      `CHAINSAW := ${join(directory, 'bin/uptest')}`,
+      `CROSSPLANE_CLI := ${join(directory, 'bin/uptest')}`,
+      'CROSSPLANE_NAMESPACE := crossplane-system', 'PROJECT_NAME := provider-fixture',
+      'INFO := true', 'OK := true', 'FAIL := false',
+      'UPTEST_EXAMPLE_LIST := examples/fixture.yaml', targets, 'local-deploy:\n\t@true\n',
+    ].join('\n'));
+    for (const failSetup of ['1', '0']) {
+      const kubectlTrace = join(directory, 'kubectl-trace');
+      const uptestTrace = join(directory, 'uptest-trace');
+      writeFileSync(kubectlTrace, '');
+      writeFileSync(uptestTrace, '');
+      const env = {...process.env, KUBECTL_TRACE: kubectlTrace, UPTEST_TRACE: uptestTrace,
+        FAIL_SETUP: failSetup, UPTEST_CLOUD_CREDENTIALS: 'synthetic-fixture', UPTEST_DATASOURCE: 'fixture-data'};
+      const setup = spawnSync('bash', ['-e', '-c', setupScript], {cwd: directory, env, encoding: 'utf8'});
+      assert.ifError(setup.error);
+      assert.equal(setup.status === 0, failSetup === '0', setup.stderr);
+      assert.ok(readFileSync(kubectlTrace, 'utf8').includes('apply\n'));
+      const setupCalls = readFileSync(kubectlTrace, 'utf8');
+      const tests = setup.status === 0 ? spawnSync('bash', ['-e', '-c', testCommand],
+        {cwd: directory, env, encoding: 'utf8'}) : null;
+      if (tests) {assert.ifError(tests.error); assert.equal(tests.status, 0, tests.stderr);}
+      assert.equal(readFileSync(kubectlTrace, 'utf8'), setupCalls, 'measured tests must not repeat credential setup');
+      const runnerArguments = readFileSync(uptestTrace, 'utf8').trim().split('\n');
+      if (tests) assert.ok(runnerArguments.includes('--setup-script='));
+      else assert.deepEqual(runnerArguments, ['']);
+      const f = fixture();
+      await authorize(f);
+      await report({...f, headSha: approvedSha, statusContext: f.outputs.status_context, state: 'pending'});
+      const result = tests ? 'success' : 'failure';
+      await runResult(() => ({report}), f.github, f.context, {info: () => {}}, {env: {
+        APPROVED_SHA: approvedSha, E2E_HEAD_SHA: approvedSha,
+        STATUS_CONTEXT: f.outputs.status_context, E2E_STATUS_CONTEXT: f.outputs.status_context,
+        EXECUTION_RESULT: result, E2E_RESULT: result,
+        E2E_PRIVATE_EXECUTOR_RESULT: 'success', E2E_TEST_RESULT: tests ? 'success' : 'skipped',
+      }});
+      assert.equal(f.history[0].state, tests ? 'success' : 'error');
+      if (tests) {
+        writeFileSync(uptestTrace, '');
+        const local = spawnSync('make', ['uptest'], {cwd: directory, env, encoding: 'utf8'});
+        assert.ifError(local.error); assert.equal(local.status, 0, local.stderr);
+        assert.ok(readFileSync(uptestTrace, 'utf8').split('\n').includes('--setup-script=cluster/test/setup.sh'),
+          'local callers must retain the default hook');
+      }
     }
   } finally {
     rmSync(directory, {recursive: true, force: true});

@@ -141,10 +141,11 @@ jobs:
       - name: Prepare Uptest
         env:
           UPTEST_DATASOURCE: ${{ secrets.UPTEST_DATASOURCE }}
+          UPTEST_CLOUD_CREDENTIALS: ${{ secrets.UPTEST_CLOUD_CREDENTIALS }}
         run: |
           mkdir -p .work
           printf '%s\n' "$UPTEST_DATASOURCE" > .work/uptest-datasource.yaml
-          make local-deploy uptest.prepare
+          make local-deploy uptest.setup
 
       - name: Run Uptest
         id: uptest
@@ -154,7 +155,7 @@ jobs:
           UPTEST_TEST_DIR: ./_output/controlplane-dump
           UPTEST_DATASOURCE_PATH: .work/uptest-datasource.yaml
           UPTEST_UPDATE_PARAMETER: ""
-        run: make uptest
+        run: make uptest UPTEST_SETUP_SCRIPT=
 
       - name: Collect Cluster Dump
         if: always() && steps.checkout.outcome == 'success'
