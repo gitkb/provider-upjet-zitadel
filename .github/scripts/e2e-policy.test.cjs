@@ -4,7 +4,10 @@
 
 const assert = require('node:assert/strict');
 const {test} = require('node:test');
-const {readFileSync} = require('node:fs');
+const {readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync} = require('node:fs');
+const {join} = require('node:path');
+const {tmpdir} = require('node:os');
+const {spawnSync} = require('node:child_process');
 const {authorize, parseCommand, report, requirePrivateRepository} = require('./e2e-policy.cjs');
 
 const approvedSha = 'a'.repeat(40);
@@ -361,6 +364,7 @@ test('the actual result job distinguishes test outcomes from incomplete executio
     ['failure', 'success', 'success', 'error'],
     ['cancelled', 'success', 'cancelled', 'error'],
     ['cancelled', 'success', 'success', 'error'],
+    ['cancelled', 'success', 'failure', 'error'],
     ['skipped', '', '', 'error'],
   ]) {
     const reports = [];
@@ -412,4 +416,59 @@ test('a failed execution privacy API followed by reporter recovery publishes inc
   }});
   assert.deepEqual(f.history.map(status => status.state), ['error', 'pending']);
   assert.match(f.history[0].description, /Could not complete$/);
+});
+
+test('actual workflow setup failures skip the measured test and report incomplete execution', async () => {
+  const workflow = readFileSync(new URL('../workflows/e2e.yaml', `file://${__filename}`), 'utf8');
+  const execution = workflow.split('  uptest:\n')[1].split('\n  result:\n')[0];
+  const preparation = execution.split('      - name: Prepare Uptest\n')[1].split('\n      - name: Run Uptest')[0];
+  const testStep = execution.split('      - name: Run Uptest\n')[1].split('\n      - name:')[0];
+  const unindent = block => block.trimEnd().split('\n').map(line => line.slice(10)).join('\n');
+  const setupScript = unindent(preparation.split('        run: |\n')[1]);
+  const testCommand = testStep.match(/\n        run: (.+)/)[1];
+  assert.equal(testCommand, 'make uptest');
+  assert.match(setupScript, /make local-deploy uptest\.prepare/);
+  assert.doesNotMatch(preparation, /id: uptest|UPTEST_CLOUD_CREDENTIALS/);
+  assert.doesNotMatch(testStep, /make e2e|make local-deploy|mkdir |printf /);
+  const makefile = readFileSync(new URL('../../Makefile', `file://${__filename}`), 'utf8');
+  assert.match(makefile, /^uptest\.prepare: \$\(UPTEST\) \$\(KUBECTL\) \$\(CHAINSAW\) \$\(CROSSPLANE_CLI\)$/m);
+  assert.match(makefile, /^uptest: uptest\.prepare$/m);
+  const resultBlock = workflow.split('  result:\n')[1].split('          script: |\n')[1];
+  const resultScript = resultBlock.trimEnd().split('\n').map(line => line.slice(12)).join('\n');
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const runResult = new AsyncFunction('require', 'github', 'context', 'core', 'process', resultScript);
+  const directory = mkdtempSync(join(tmpdir(), 'e2e-policy-'));
+  try {
+    mkdirSync(join(directory, 'bin'));
+    writeFileSync(join(directory, 'bin/make'), '#!/bin/sh\nfor target in "$@"; do\n  echo "$target" >> "$MAKE_TRACE"\n  if [ "$target" = "$FAIL_TARGET" ]; then exit 42; fi\ndone\n', {mode: 0o755});
+    for (const [failTarget, expectedTargets, expected] of [
+      ['local-deploy', ['local-deploy'], 'error'],
+      ['uptest.prepare', ['local-deploy', 'uptest.prepare'], 'error'],
+      ['uptest', ['local-deploy', 'uptest.prepare', 'uptest'], 'failure'],
+      ['', ['local-deploy', 'uptest.prepare', 'uptest'], 'success'],
+    ]) {
+      const trace = join(directory, 'trace');
+      writeFileSync(trace, '');
+      const env = {...process.env, PATH: `${join(directory, 'bin')}:${process.env.PATH}`,
+        MAKE_TRACE: trace, FAIL_TARGET: failTarget, UPTEST_DATASOURCE: 'fixture-data'};
+      const setup = spawnSync('bash', ['-e', '-c', setupScript], {cwd: directory, env, encoding: 'utf8'});
+      assert.ifError(setup.error);
+      const tests = setup.status === 0 ? spawnSync('bash', ['-e', '-c', testCommand],
+        {cwd: directory, env, encoding: 'utf8'}) : null;
+      if (tests) assert.ifError(tests.error);
+      assert.deepEqual(readFileSync(trace, 'utf8').trim().split('\n'), expectedTargets);
+      assert.equal(readFileSync(join(directory, '.work/uptest-datasource.yaml'), 'utf8'), 'fixture-data\n');
+      const testResult = !tests ? 'skipped' : tests.status === 0 ? 'success' : 'failure';
+      const executionResult = setup.status === 0 && tests.status === 0 ? 'success' : 'failure';
+      const reports = [];
+      await runResult(() => ({report: async args => {reports.push(args); return {published: true};}}), {}, {},
+        {info: () => {}}, {env: {APPROVED_SHA: approvedSha, E2E_HEAD_SHA: approvedSha,
+          STATUS_CONTEXT: 'Uptest-0123456789abcdef', E2E_STATUS_CONTEXT: 'Uptest-0123456789abcdef',
+          EXECUTION_RESULT: executionResult, E2E_RESULT: executionResult,
+          E2E_PRIVATE_EXECUTOR_RESULT: 'success', E2E_TEST_RESULT: testResult}});
+      assert.equal(reports[0].state, expected, failTarget);
+    }
+  } finally {
+    rmSync(directory, {recursive: true, force: true});
+  }
 });

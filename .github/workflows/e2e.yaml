@@ -138,6 +138,14 @@ jobs:
       - name: Vendor Dependencies
         run: make vendor vendor.check
 
+      - name: Prepare Uptest
+        env:
+          UPTEST_DATASOURCE: ${{ secrets.UPTEST_DATASOURCE }}
+        run: |
+          mkdir -p .work
+          printf '%s\n' "$UPTEST_DATASOURCE" > .work/uptest-datasource.yaml
+          make local-deploy uptest.prepare
+
       - name: Run Uptest
         id: uptest
         env:
@@ -145,12 +153,8 @@ jobs:
           UPTEST_EXAMPLE_LIST: ${{ needs.authorize.outputs.example_list }}
           UPTEST_TEST_DIR: ./_output/controlplane-dump
           UPTEST_DATASOURCE_PATH: .work/uptest-datasource.yaml
-          UPTEST_DATASOURCE: ${{ secrets.UPTEST_DATASOURCE }}
           UPTEST_UPDATE_PARAMETER: ""
-        run: |
-          mkdir -p .work
-          printf '%s' "$UPTEST_DATASOURCE" > "$UPTEST_DATASOURCE_PATH"
-          make e2e
+        run: make uptest
 
       - name: Collect Cluster Dump
         if: always() && steps.checkout.outcome == 'success'
@@ -209,7 +213,7 @@ jobs:
             const privateExecutor = process.env.E2E_PRIVATE_EXECUTOR_RESULT;
             const testResult = process.env.E2E_TEST_RESULT;
             core.info(`E2E execution result: ${result}; private-executor result: ${privateExecutor}; test result: ${testResult}; pending-status result: ${process.env.E2E_PENDING_RESULT}`);
-            const state = privateExecutor === 'success' && testResult === 'failure' ? 'failure'
+            const state = result === 'failure' && privateExecutor === 'success' && testResult === 'failure' ? 'failure'
               : privateExecutor === 'success' && testResult === 'success' && result === 'success' ? 'success' : 'error';
             await report({ github, context,
               headSha: process.env.E2E_HEAD_SHA,
