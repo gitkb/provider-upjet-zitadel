@@ -336,7 +336,7 @@ test('the actual queued or retried execution rechecks privacy after successful a
 });
 
 
-test('the actual result job reports skipped and cancelled execution as incomplete', async () => {
+test('the actual result job distinguishes test outcomes from incomplete execution', async () => {
   const workflow = readFileSync(new URL('../workflows/e2e.yaml', `file://${__filename}`), 'utf8');
   const resultJob = workflow.split('  result:\n')[1];
   assert.ok(resultJob, 'trusted result job must exist');
@@ -345,8 +345,23 @@ test('the actual result job reports skipped and cancelled execution as incomplet
   const script = block.trimEnd().split('\n').map(line => line.slice(12)).join('\n');
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
   const run = new AsyncFunction('require', 'github', 'context', 'core', 'process', script);
-  for (const [executionResult, expected] of [
-    ['success', 'success'], ['failure', 'failure'], ['cancelled', 'error'], ['skipped', 'error'],
+  assert.match(workflow, /private_executor_result: \$\{\{ steps\.private_executor\.outcome \}\}/);
+  assert.match(workflow, /test_result: \$\{\{ steps\.uptest\.outcome \}\}/);
+  assert.match(workflow, /name: Recheck live private executor before PR checkout\n        id: private_executor/);
+  assert.match(workflow, /name: Run Uptest\n        id: uptest/);
+  assert.match(resultJob, /E2E_PRIVATE_EXECUTOR_RESULT: \$\{\{ needs\.uptest\.outputs\.private_executor_result \}\}/);
+  assert.match(resultJob, /E2E_TEST_RESULT: \$\{\{ needs\.uptest\.outputs\.test_result \}\}/);
+  for (const [executionResult, privateExecutorResult, testResult, expected] of [
+    ['success', 'success', 'success', 'success'],
+    ['failure', 'success', 'failure', 'failure'],
+    ['failure', 'failure', 'skipped', 'error'],
+    ['failure', 'skipped', 'skipped', 'error'],
+    ['failure', '', '', 'error'],
+    ['failure', 'success', 'skipped', 'error'],
+    ['failure', 'success', 'success', 'error'],
+    ['cancelled', 'success', 'cancelled', 'error'],
+    ['cancelled', 'success', 'success', 'error'],
+    ['skipped', '', '', 'error'],
   ]) {
     const reports = [];
     const statusContext = 'Uptest-0123456789abcdef';
@@ -354,6 +369,7 @@ test('the actual result job reports skipped and cancelled execution as incomplet
       APPROVED_SHA: approvedSha, E2E_HEAD_SHA: approvedSha,
       STATUS_CONTEXT: statusContext, E2E_STATUS_CONTEXT: statusContext,
       EXECUTION_RESULT: executionResult, E2E_RESULT: executionResult,
+      E2E_PRIVATE_EXECUTOR_RESULT: privateExecutorResult, E2E_TEST_RESULT: testResult,
       PENDING_RESULT: 'failure', E2E_PENDING_RESULT: 'failure',
     };
     const mockRequire = path => {
@@ -366,4 +382,34 @@ test('the actual result job reports skipped and cancelled execution as incomplet
     assert.equal(reports[0].statusContext, statusContext);
     assert.equal(reports[0].state, expected, executionResult);
   }
+});
+
+test('a failed execution privacy API followed by reporter recovery publishes incomplete, not failed tests', async () => {
+  const workflow = readFileSync(new URL('../workflows/e2e.yaml', `file://${__filename}`), 'utf8');
+  const execution = workflow.split('  uptest:\n')[1].split('\n  result:\n')[0];
+  const executionBlock = execution.split('          script: |\n')[1].split('\n      - name:')[0];
+  const resultBlock = workflow.split('  result:\n')[1].split('          script: |\n')[1];
+  const unindent = block => block.trimEnd().split('\n').map(line => line.slice(12)).join('\n');
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const runExecution = new AsyncFunction('require', 'github', 'context', unindent(executionBlock));
+  const runResult = new AsyncFunction('require', 'github', 'context', 'core', 'process', unindent(resultBlock));
+  const mockRequire = path => {
+    assert.equal(path, './.github/scripts/e2e-policy.cjs');
+    return {requirePrivateRepository, report};
+  };
+  const f = fixture();
+  await authorize(f);
+  await report({...f, headSha: approvedSha, statusContext: f.outputs.status_context, state: 'pending'});
+  const liveRepository = f.github.rest.repos.get;
+  f.github.rest.repos.get = async () => {throw new Error('Repository API unavailable');};
+  await assert.rejects(runExecution(mockRequire, f.github, f.context), /Repository API unavailable/);
+  f.github.rest.repos.get = liveRepository;
+  await runResult(mockRequire, f.github, f.context, {info: () => {}}, {env: {
+    E2E_HEAD_SHA: approvedSha, E2E_STATUS_CONTEXT: f.outputs.status_context,
+    APPROVED_SHA: approvedSha, STATUS_CONTEXT: f.outputs.status_context,
+    E2E_RESULT: 'failure', E2E_PRIVATE_EXECUTOR_RESULT: 'failure', E2E_TEST_RESULT: 'skipped',
+    EXECUTION_RESULT: 'failure', E2E_PENDING_RESULT: 'success', PENDING_RESULT: 'success',
+  }});
+  assert.deepEqual(f.history.map(status => status.state), ['error', 'pending']);
+  assert.match(f.history[0].description, /Could not complete$/);
 });

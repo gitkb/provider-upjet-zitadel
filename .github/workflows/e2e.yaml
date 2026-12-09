@@ -91,6 +91,9 @@ jobs:
       queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    outputs:
+      private_executor_result: ${{ steps.private_executor.outcome }}
+      test_result: ${{ steps.uptest.outcome }}
     permissions:
       contents: read
     steps:
@@ -102,6 +105,7 @@ jobs:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
       - name: Recheck live private executor before PR checkout
+        id: private_executor
         uses: actions/github-script@373c709c69115d41ff229c7e5df9f8788daa9553 # v9
         with:
           script: |
@@ -135,6 +139,7 @@ jobs:
         run: make vendor vendor.check
 
       - name: Run Uptest
+        id: uptest
         env:
           UPTEST_CLOUD_CREDENTIALS: ${{ secrets.UPTEST_CLOUD_CREDENTIALS }}
           UPTEST_EXAMPLE_LIST: ${{ needs.authorize.outputs.example_list }}
@@ -194,13 +199,19 @@ jobs:
           E2E_HEAD_SHA: ${{ needs.authorize.outputs.head_sha }}
           E2E_STATUS_CONTEXT: ${{ needs.authorize.outputs.status_context }}
           E2E_RESULT: ${{ needs.uptest.result }}
+          E2E_PRIVATE_EXECUTOR_RESULT: ${{ needs.uptest.outputs.private_executor_result }}
+          E2E_TEST_RESULT: ${{ needs.uptest.outputs.test_result }}
           E2E_PENDING_RESULT: ${{ needs.pending.result }}
         with:
           script: |
             const { report } = require('./.github/scripts/e2e-policy.cjs');
             const result = process.env.E2E_RESULT;
-            core.info(`E2E execution result: ${result}; pending-status result: ${process.env.E2E_PENDING_RESULT}`);
+            const privateExecutor = process.env.E2E_PRIVATE_EXECUTOR_RESULT;
+            const testResult = process.env.E2E_TEST_RESULT;
+            core.info(`E2E execution result: ${result}; private-executor result: ${privateExecutor}; test result: ${testResult}; pending-status result: ${process.env.E2E_PENDING_RESULT}`);
+            const state = privateExecutor === 'success' && testResult === 'failure' ? 'failure'
+              : privateExecutor === 'success' && testResult === 'success' && result === 'success' ? 'success' : 'error';
             await report({ github, context,
               headSha: process.env.E2E_HEAD_SHA,
               statusContext: process.env.E2E_STATUS_CONTEXT,
-              state: result === 'success' ? 'success' : result === 'failure' ? 'failure' : 'error' });
+              state });
