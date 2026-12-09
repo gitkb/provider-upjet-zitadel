@@ -145,4 +145,4 @@ async function report({github, context, headSha, statusContext, state}) {
   return {published: true, owner: context.runNumber};
 }
 
-module.exports = {authorize, parseCommand, report};
+module.exports = {authorize, parseCommand, report, requirePrivateRepository};

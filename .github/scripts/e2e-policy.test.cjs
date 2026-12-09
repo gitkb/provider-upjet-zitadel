@@ -5,7 +5,7 @@
 const assert = require('node:assert/strict');
 const {test} = require('node:test');
 const {readFileSync} = require('node:fs');
-const {authorize, parseCommand, report} = require('./e2e-policy.cjs');
+const {authorize, parseCommand, report, requirePrivateRepository} = require('./e2e-policy.cjs');
 
 const approvedSha = 'a'.repeat(40);
 const repo = {id: 42, full_name: 'gitkb/provider', fork: true, private: true, visibility: 'private'};
@@ -270,6 +270,15 @@ test('workflow isolates trusted policy/reporting code from PR execution', () => 
     assert.match(trusted, /persist-credentials: false/);
   }
   assert.match(execution, /ref: \$\{\{ needs\.authorize\.outputs\.head_sha \}\}/);
+  const trustedCheckout = execution.indexOf('ref: ${{ github.workflow_sha }}');
+  const privacyCheck = execution.indexOf('await requirePrivateRepository({github, context});');
+  const approvedCheckout = execution.indexOf('ref: ${{ needs.authorize.outputs.head_sha }}');
+  const credentials = execution.indexOf('UPTEST_CLOUD_CREDENTIALS:');
+  assert.ok(trustedCheckout >= 0 && trustedCheckout < privacyCheck &&
+    privacyCheck < approvedCheckout && approvedCheckout < credentials,
+  'execution must recheck live privacy from trusted code before PR checkout and credentials');
+  assert.match(execution.slice(0, privacyCheck), /persist-credentials: false/);
+  assert.doesNotMatch(execution.slice(0, privacyCheck), /submodules: true|make |secrets\./);
   assert.match(execution, /persist-credentials: false/);
   assert.match(execution, /permissions:\n      contents: read/);
   assert.doesNotMatch(execution, /statuses: write|pull-requests: write|GH_TOKEN:|GITHUB_TOKEN:|gh pr checkout/);
@@ -286,6 +295,44 @@ test('workflow isolates trusted policy/reporting code from PR execution', () => 
   }
   assert.match(execution, /timeout-minutes: 360/);
   assert.doesNotMatch(workflow, /echo "\$\{\{ secrets\./);
+});
+
+test('the actual queued or retried execution rechecks privacy after successful admission and pending', async () => {
+  const workflow = readFileSync(new URL('../workflows/e2e.yaml', `file://${__filename}`), 'utf8');
+  const execution = workflow.split('  uptest:\n')[1].split('\n  result:\n')[0];
+  const block = execution.split('          script: |\n')[1].split('\n      - name:')[0];
+  const script = block.trimEnd().split('\n').map(line => line.slice(12)).join('\n');
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const run = new AsyncFunction('require', 'github', 'context', script);
+  const mockRequire = path => {
+    assert.equal(path, './.github/scripts/e2e-policy.cjs');
+    return {requirePrivateRepository};
+  };
+  for (const [mutate, expected] of [
+    [() => {}, null],
+    [f => {f.liveRepository.private = false; f.liveRepository.visibility = 'public';}, /private repository executor/],
+    [f => {f.liveRepository.visibility = 'internal';}, /private repository executor/],
+    [f => {delete f.liveRepository.private;}, /private repository executor/],
+    [f => {delete f.liveRepository.visibility;}, /private repository executor/],
+    [f => {f.liveRepository.id = 99;}, /live repository identity/],
+    [f => {f.github.rest.repos.get = async () => {throw new Error('Repository API unavailable');};}, /Repository API unavailable/],
+  ]) {
+    const f = fixture();
+    await authorize(f);
+    await report({...f, headSha: approvedSha, statusContext: f.outputs.status_context, state: 'pending'});
+    mutate(f);
+    f.context.runAttempt = 2;
+    f.calls.length = 0;
+    assert.equal(f.outputs.allowed, 'true');
+    assert.equal(f.outputs.private_repository, 'true');
+    assert.equal(f.context.payload.repository.private, true);
+    if (expected) await assert.rejects(run(mockRequire, f.github, f.context), expected);
+    else await run(mockRequire, f.github, f.context);
+    assert.ok(f.calls.every(([name]) => name === 'repository'));
+    if (!expected) assert.deepEqual(f.calls.map(([name]) => name), ['repository']);
+    assert.equal(f.history.length, 1);
+    assert.equal(f.history[0].state, 'pending');
+  }
 });
 
 
